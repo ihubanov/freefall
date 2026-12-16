@@ -41,6 +41,8 @@ pub struct Portal {
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a Response may take: the user may be looking at a picker.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a new capture waits for PipeWire's first frame (PortalCapture::new).
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
@@ -319,6 +321,15 @@ pub struct PortalCapture {
 
 impl PortalCapture {
     pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
+        // PipeWire delivers the first frame a moment after the portal session
+        // starts. The session's displays, bounds and first grab all read the
+        // latest frame, so without one the run failed at once with "no frame
+        // from the compositor yet". Wait briefly for it; past the deadline the
+        // grab reports that error as before.
+        let deadline = std::time::Instant::now() + FIRST_FRAME_WAIT;
+        while frames.latest().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         PortalCapture {
             session,
             frames,

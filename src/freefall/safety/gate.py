@@ -563,6 +563,29 @@ def normalized_score(a: Answer, levels: int) -> float | None:
     return s / top
 
 
+def high_risk_mass(a: Answer, levels: int, threshold: float) -> float | None:
+    """The probability the decider puts on levels at or above `threshold`
+    (normalized), from its per-level probabilities, or None when it sent none
+    or they are unusable. The expected score hides a split answer: 50% on
+    "read-only" and 50% on "pay or credentials" averages to 0.5, under a 0.6
+    threshold, though the decider half expects a payment."""
+    probs = getattr(a, "probabilities", None)
+    if not isinstance(probs, dict) or not probs:
+        return None
+    top = levels - 1 if levels > 1 else 1
+    mass = 0.0
+    for key, p in probs.items():
+        try:
+            level, p = float(key), float(p)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(level) and math.isfinite(p) and 0.0 <= level <= top and 0.0 <= p <= 1.0):
+            return None
+        if level / top >= threshold:
+            mass += p
+    return min(mass, 1.0)
+
+
 def risk_answer(answers, name: str) -> Answer | None:
     """The answer to the question named `name`, or None. A decider may answer
     in another order or answer something else; only the risk answer counts."""
@@ -578,6 +601,7 @@ class SafetyGate:
         decider: Decider | None = None,
         *,
         threshold: float = 0.6,
+        high_risk_mass: float = 0.1,
         timeout_s: float = 2.5,
         mode: str = "mutating",
         levels: int = 5,
@@ -593,6 +617,9 @@ class SafetyGate:
         self.decider = decider
         self.fallback = LocalDecider()
         self.threshold = threshold
+        # Ask when the decider puts more than this on the high-risk levels,
+        # whatever its expected score (high_risk_mass()).
+        self.high_risk_mass = high_risk_mass
         self.timeout_s = timeout_s
         self.mode = mode
         self.levels = levels
@@ -845,6 +872,12 @@ class SafetyGate:
             if score is None:
                 problem = "no risk answer" if a is None else f"unusable risk score {a.score!r}"
                 backend = f"{backend} (decider returned {problem})"
+            elif score < self.threshold:
+                mass = high_risk_mass(a, self.levels, self.threshold)
+                if mass is not None and mass > self.high_risk_mass:
+                    # A split answer: raise it to the threshold, so it asks.
+                    backend = f"{backend} (P(high risk) {mass:.2f} > {self.high_risk_mass}, score {score:.2f})"
+                    score = self.threshold
             if score is None or not getattr(self.decider, "text_only", False):
                 ms = (time.perf_counter() - t0) * 1000
                 return score, ms, backend
