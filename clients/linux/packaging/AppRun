@@ -14,6 +14,19 @@ PY="$HERE/python/bin/python3"
 CLIENT="$HERE/usr/bin/freefall-linux"
 export PYTHONNOUSERSITE=1
 
+# The client registers this app id with the desktop portal (portal_dbus.rs
+# APP_ID). GNOME accepts it only with an installed <id>.desktop file whose
+# program exists, and refuses the stop shortcut (so background mode) without
+# it. Install one pointing at this AppImage, once; never overwrite another.
+APP_ID="${FREEFALL_APP_ID:-io.github.walidboulanouar.Freefall}"
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+DESKTOP="$APPS/$APP_ID.desktop"
+if [ -n "${APPIMAGE:-}" ] && { [ ! -f "$DESKTOP" ] || grep -q '^X-Freefall-AppRun=1$' "$DESKTOP"; }; then
+  mkdir -p "$APPS"
+  sed -e "s|^Exec=.*|Exec=\"$APPIMAGE\"|" -e '$a X-Freefall-AppRun=1' "$HERE/freefall.desktop" > "$DESKTOP.tmp" \
+    && mv "$DESKTOP.tmp" "$DESKTOP" || rm -f "$DESKTOP.tmp"
+fi
+
 brain() {
   exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' serve --host 127.0.0.1 "$@"
 }

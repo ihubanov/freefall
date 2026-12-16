@@ -41,6 +41,31 @@ pub struct Portal {
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a Response may take: the user may be looking at a picker.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The app id this client registers with the portal (see register_app_id).
+/// FREEFALL_APP_ID overrides it; AppRun installs the matching desktop file.
+pub const APP_ID: &str = "io.github.walidboulanouar.Freefall";
+
+/// Register an app id for this connection with the host portal registry.
+/// GNOME's GlobalShortcuts portal refuses an unsandboxed caller without one
+/// ("An app id is required"), so on GNOME the stop shortcut, and with it
+/// background mode, was never available. The registry only accepts an id
+/// with an installed `<id>.desktop` file, and only as the connection's first
+/// portal call. Best effort: on a portal without the registry (older
+/// xdg-desktop-portal, other desktops) nothing changes.
+fn register_app_id(conn: &Connection) {
+    let id = std::env::var("FREEFALL_APP_ID").unwrap_or_else(|_| APP_ID.to_string());
+    let options: HashMap<&str, Value> = HashMap::new();
+    if let Err(err) = conn.call_method(
+        Some(DESTINATION),
+        OBJECT,
+        Some("org.freedesktop.host.portal.Registry"),
+        "Register",
+        &(id.as_str(), options),
+    ) {
+        eprintln!("note: could not register app id {id} with the desktop portal: {err}");
+    }
+}
+
 /// How long a new capture waits for PipeWire's first frame (PortalCapture::new).
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 
@@ -51,6 +76,7 @@ impl Portal {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
+        register_app_id(&conn);
         Ok(Portal { conn, tokens: 0 })
     }
 
