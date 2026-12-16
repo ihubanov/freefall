@@ -144,6 +144,17 @@ BACKGROUND_HINT = (
     "typing or pressing keys there."
 )
 
+# The Linux client's background mode posts no pointer or key input at all: it
+# acts only through AT-SPI elements (clients/linux/src/input.rs refuses the
+# rest with BACKGROUND_REFUSAL), so a click or key line fails the task.
+LINUX_BACKGROUND_HINT = (
+    "Mode: background on Linux. Only element commands work here: press #N on buttons, links and menu items, and "
+    'type #N "text" into a field, using the #N elements listed this turn. Do not write focus #N, and do not press '
+    "a text field: that would take the user's focus and is refused. Clicks, coordinates, scrolling and key presses "
+    "are refused too, and a refused line stops the task. type #N inserts the text at the field's caret. If no "
+    "listed element can do the task, say so and write done instead of trying other commands."
+)
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """
