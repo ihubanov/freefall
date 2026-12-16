@@ -29,6 +29,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod confirm;
 pub mod display;
 pub mod input;
 pub mod keysyms;
@@ -100,6 +101,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
+        confirm: confirm::asker(),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

@@ -49,6 +49,12 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Asks the user to approve one action: (summary, countdown in seconds).
+/// Some(true) approves; Some(false), None (no answer, no UI) or a timeout
+/// deny. Called only when the policy is Deny, so a client with a UI asks
+/// where a headless one refuses.
+pub type ConfirmAsker = Box<dyn FnMut(&str, f64) -> Option<bool>>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -77,6 +83,7 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    asker: Option<ConfirmAsker>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -106,6 +113,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            asker: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -320,7 +328,13 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && (self.cfg.confirm == ConfirmPolicy::Approve
+                        || self
+                            .asker
+                            .as_mut()
+                            .and_then(|ask| ask(&r.summary, r.countdown_s))
+                            .unwrap_or(false));
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -492,6 +506,12 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Ask the user on every `confirm.request` (an on-screen dialog) instead
+    /// of answering from the policy alone. Approve still approves unasked.
+    pub fn set_confirm_asker(&mut self, asker: ConfirmAsker) {
+        self.asker = Some(asker);
     }
 
     /// Feed everything the user did since the last poll to the session.

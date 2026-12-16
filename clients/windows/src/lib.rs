@@ -83,6 +83,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
+        confirm: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -92,6 +93,7 @@ fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
+        confirm: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

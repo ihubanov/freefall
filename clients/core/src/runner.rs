@@ -126,6 +126,9 @@ pub struct RunHooks {
     /// between brain messages and before every command (Esc twice stops
     /// everything, other input takes over).
     pub user_events: UserMonitor,
+    /// Asks the user on every confirmation (an on-screen dialog). None: a
+    /// headless run, which denies every confirmation.
+    pub confirm: Option<crate::session::ConfirmAsker>,
 }
 
 impl RunHooks {
@@ -134,6 +137,7 @@ impl RunHooks {
         RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
+            confirm: None,
         }
     }
 }
@@ -188,6 +192,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = hooks.confirm {
+        c.set_confirm_asker(ask);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;

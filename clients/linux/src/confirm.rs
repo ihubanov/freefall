@@ -1,0 +1,161 @@
+//! On-screen confirmation: when the brain's safety gate asks before an action
+//! (sending, deleting, paying, credentials, Return in a text area), show a
+//! dialog and send the user's answer, instead of denying every confirmation.
+//!
+//! The dialog is zenity (GTK, present on GNOME and most desktops). It is
+//! started with an argument list (no shell), its text is plain (`--no-markup`,
+//! so model-written text cannot format or link), and it closes itself when
+//! the brain's countdown runs out. Anything but an explicit Allow is a denial:
+//! Deny, closing the window, the timeout, zenity failing or missing.
+//! FREEFALL_CONFIRM=deny turns the dialog off (every confirmation denied).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use freefall_client_core::session::ConfirmAsker;
+
+const TITLE: &str = "Freefall: allow this action?";
+/// Longest summary shown; the brain's summaries are one line.
+const MAX_SUMMARY: usize = 600;
+/// Seconds kept back from the brain's countdown, so the answer arrives in time.
+const MARGIN_S: f64 = 2.0;
+
+/// The dialog asker for a real run, or None when confirmations stay denied
+/// (FREEFALL_CONFIRM=deny, or no zenity on an absolute PATH entry).
+pub fn asker() -> Option<ConfirmAsker> {
+    if std::env::var("FREEFALL_CONFIRM").is_ok_and(|v| v.eq_ignore_ascii_case("deny")) {
+        return None;
+    }
+    let Some(zenity) = find_in_path("zenity", &std::env::var("PATH").unwrap_or_default()) else {
+        eprintln!("note: no zenity found, so every confirmation is denied (install zenity to be asked)");
+        return None;
+    };
+    Some(Box::new(move |summary: &str, countdown_s: f64| {
+        ask(&zenity, summary, countdown_s)
+    }))
+}
+
+fn ask(zenity: &Path, summary: &str, countdown_s: f64) -> Option<bool> {
+    let status = Command::new(zenity)
+        .args(dialog_args(summary, countdown_s))
+        // The AppImage's own libraries must not leak into the system's GTK.
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    approved(status.code())
+}
+
+/// zenity's exit code: 0 Allow; 1 Deny or closed; 5 timed out; else failed.
+fn approved(code: Option<i32>) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(1) | Some(5) => Some(false),
+        _ => None,
+    }
+}
+
+fn dialog_args(summary: &str, countdown_s: f64) -> Vec<String> {
+    let timeout = if countdown_s.is_finite() {
+        (countdown_s - MARGIN_S).clamp(5.0, 300.0) as u64
+    } else {
+        30
+    };
+    let text = format!(
+        "Freefall wants to:\n\n{}\n\nAllow only if you asked for this. Closes as Deny in {timeout} s.",
+        plain(summary)
+    );
+    vec![
+        "--question".into(),
+        "--no-markup".into(),
+        "--title".into(),
+        TITLE.into(),
+        "--text".into(),
+        text,
+        "--ok-label".into(),
+        "Allow".into(),
+        "--cancel-label".into(),
+        "Deny".into(),
+        "--default-cancel".into(),
+        "--timeout".into(),
+        timeout.to_string(),
+        "--width".into(),
+        "460".into(),
+    ]
+}
+
+/// One readable paragraph: control and format characters dropped (no hidden
+/// or reordered text), length capped.
+fn plain(summary: &str) -> String {
+    let cleaned: String = summary
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control() && !is_format(*c))
+        .collect();
+    let mut out: String = cleaned.trim().chars().take(MAX_SUMMARY).collect();
+    if cleaned.trim().chars().count() > MAX_SUMMARY {
+        out.push('…');
+    }
+    out
+}
+
+/// Bidirectional overrides and zero-width characters, which can make the
+/// shown text differ from what runs.
+fn is_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// `name` in an absolute PATH entry (never empty, relative or current-folder entries).
+fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| Path::new(dir).join(name))
+        .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_allow_approves() {
+        assert_eq!(approved(Some(0)), Some(true));
+        assert_eq!(approved(Some(1)), Some(false));
+        assert_eq!(approved(Some(5)), Some(false));
+        assert_eq!(approved(Some(255)), None);
+        assert_eq!(approved(None), None);
+    }
+
+    #[test]
+    fn dialog_is_plain_text_deny_by_default_and_times_out() {
+        let args = dialog_args("press return (send) <b>now</b>", 60.0);
+        assert!(args.contains(&"--no-markup".to_string()));
+        assert!(args.contains(&"--default-cancel".to_string()));
+        let t = args.iter().position(|a| a == "--timeout").unwrap();
+        assert_eq!(args[t + 1], "58");
+        assert!(args.iter().any(|a| a.contains("press return (send) <b>now</b>")));
+        let short = dialog_args("x", 1.0);
+        let t = short.iter().position(|a| a == "--timeout").unwrap();
+        assert_eq!(short[t + 1], "5");
+        let odd = dialog_args("x", f64::NAN);
+        let t = odd.iter().position(|a| a == "--timeout").unwrap();
+        assert_eq!(odd[t + 1], "30");
+    }
+
+    #[test]
+    fn summary_drops_hidden_characters_and_is_capped() {
+        assert_eq!(plain("send\u{202E}gnp.exe\u{200B} now\n"), "sendgnp.exe now");
+        assert_eq!(plain("a\tb\x07c"), "a bc");
+        let long = "x".repeat(MAX_SUMMARY + 10);
+        assert_eq!(plain(&long).chars().count(), MAX_SUMMARY + 1);
+    }
+
+    #[test]
+    fn path_lookup_skips_relative_entries() {
+        assert_eq!(find_in_path("sh", "relative:.:"), None);
+        assert!(find_in_path("sh", "/bin:/usr/bin").is_some());
+    }
+}
