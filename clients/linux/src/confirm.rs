@@ -156,6 +156,7 @@ mod tests {
     #[test]
     fn path_lookup_skips_relative_entries() {
         assert_eq!(find_in_path("sh", "relative:.:"), None);
+        #[cfg(unix)]
         assert!(find_in_path("sh", "/bin:/usr/bin").is_some());
     }
 }
