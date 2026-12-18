@@ -68,7 +68,7 @@ STREAM_GRACE_S = 4.0
 PARTIAL_AFTER_S = 0.4
 # A final is the stream's settled text: wait this long after the end of
 # speech for one before a partial answers instead.
-FINAL_WAIT_S = 2.0
+FINAL_WAIT_S = 2.5
 WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
 VOICE_PROMPT = (
     "\n\nYou talk with the user by voice: your text replies are spoken aloud. Answer in one or two short "
