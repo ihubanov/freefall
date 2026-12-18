@@ -356,6 +356,7 @@ def test_a_partial_after_the_end_of_speech_answers_when_no_final_comes():
         stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
         b, _ = streaming(servers, stream)
         b.partial_after_s = 0.0
+        b.final_wait_s = 0.0
         b.stt.transcribe = AsyncMock(return_value="unused")
         await b.connect("sys", [])
         # A partial from before the user stopped never counts.
@@ -385,3 +386,27 @@ def test_a_partial_after_the_end_of_speech_answers_when_no_final_comes():
     assert [e.text for e in first if e.kind == "transcript_in"] == ["what is this"]
     assert [e.text for e in second if e.kind == "transcript_in"] == ["Do you hear me?"]
     assert len(servers.chat_bodies) == 2
+
+
+def test_a_prompt_final_wins_over_the_partial():
+    async def run():
+        servers = Servers([{"content": "It is a text editor."}])
+        stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
+        b, _ = streaming(servers, stream)
+        b.partial_after_s = 0.0
+        b.final_wait_s = 0.5
+        b.stt.transcribe = AsyncMock(return_value="unused")
+        await b.connect("sys", [])
+        for chunk in (loud(0.8), quiet(1.0)):
+            for i in range(0, len(chunk), 4800):
+                await b.send_audio(chunk[i : i + 4800], 24000)
+        stream.say({"type": "partial", "text": "what is these"})
+        await asyncio.sleep(0.1)
+        stream.say({"type": "final", "final_kind": "utterance", "text": "What is this?"})
+        events = await collect(b)
+        await b.close()
+        return b, events
+
+    b, events = asyncio.run(run())
+    b.stt.transcribe.assert_not_called()
+    assert [e.text for e in events if e.kind == "transcript_in"] == ["What is this?"]

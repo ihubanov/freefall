@@ -66,6 +66,9 @@ STREAM_GRACE_S = 4.0
 # partial that comes this long after the end of speech is taken as the
 # utterance (its words not answered yet); the stream's final is then dropped.
 PARTIAL_AFTER_S = 0.4
+# A final is the stream's settled text: wait this long after the end of
+# speech for one before a partial answers instead.
+FINAL_WAIT_S = 2.0
 WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
 VOICE_PROMPT = (
     "\n\nYou talk with the user by voice: your text replies are spoken aloud. Answer in one or two short "
@@ -154,6 +157,7 @@ class VoiceStudioBackend:
         self._skip_finals = 0
         self.stream_grace_s = STREAM_GRACE_S
         self.partial_after_s = PARTIAL_AFTER_S
+        self.final_wait_s = FINAL_WAIT_S
         # The stream's running text, when it last changed, and how much of it
         # was already answered as an utterance (partials grow until a final).
         self._partial = ""
@@ -322,8 +326,9 @@ class VoiceStudioBackend:
         while time.monotonic() < deadline:
             if self._answered >= n or self._ws is None:
                 break
+            waited = time.monotonic() >= start + self.final_wait_s
             fresh_enough = self._partial_at >= start + self.partial_after_s
-            if fresh_enough and (text := self._fresh_partial()):
+            if waited and fresh_enough and (text := self._fresh_partial()):
                 self._answered = n
                 self._partial_used = self._partial
                 self._utterance(text)
