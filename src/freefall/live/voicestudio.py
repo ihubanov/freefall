@@ -1,7 +1,8 @@
 """Cascaded live backend for self-hosted speech: speech-to-text, a chat model
 with tools, then text-to-speech, instead of one realtime speech model.
 
-    mic PCM -> EnergyVAD -> batch STT (one request per utterance)
+    mic PCM -> live STT stream (VoiceStudio, ?pcm=1), or when the server
+               cannot take PCM: EnergyVAD -> batch STT per utterance
             -> chat model (OpenAI-compatible, streamed, tools, newest frame)
             -> sentences -> TTS (/v1/audio/speech, PCM 24 kHz) -> audio_out
 
@@ -13,6 +14,10 @@ servers work. Spec: `voicestudio:<chat model>`. Addresses:
 - speech: `base_urls.voicestudio` / FREEFALL_VOICESTUDIO_BASE_URL, falling
   back to the chat address (key: VOICESTUDIO_API_KEY, optional)
 
+The live stream is used when its session.started says it reads PCM;
+otherwise (and if the stream drops) each utterance goes to the batch
+endpoint. FREEFALL_VOICESTUDIO_STREAM=0 always uses batch.
+
 Speech is half duplex by default: while the agent's reply is playing, the
 microphone does not open a new utterance, so the speaker is not heard as the
 user. FREEFALL_VOICESTUDIO_BARGE_IN=1 (with a headset) lets the user talk
@@ -22,13 +27,16 @@ over the reply, which stops it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import time
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
+from urllib.parse import urlencode
 
 import httpx
+from websockets.asyncio.client import connect as ws_connect
 
 from ..audio.stt import OpenAITranscription
 from ..audio.vad import EnergyVAD
@@ -104,6 +112,8 @@ class VoiceStudioBackend:
         barge_in: bool = False,
         speak: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
+        stream: bool = True,
+        stream_connect: Callable[[str], Awaitable[Any]] | None = None,
     ):
         if not chat_base_url:
             raise ProviderError("voicestudio: no chat model address (set FREEFALL_VLLM_BASE_URL or base_urls.vllm)")
@@ -122,6 +132,10 @@ class VoiceStudioBackend:
         self.stt = OpenAITranscription(stt_model, speech_key, self.speech_url, "voicestudio", language)
         self.vad = EnergyVAD(rate=STT_RATE, hangover_ms=max(300, silence_ms))
         self._transport = transport
+        self.stream = stream
+        self._stream_connect = stream_connect or self._ws_connect
+        self._ws: Any = None  # the live STT stream while it reads PCM
+        self._ws_reader: asyncio.Task | None = None
         self._http: httpx.AsyncClient | None = None
         self._q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._system = ""
@@ -148,9 +162,61 @@ class VoiceStudioBackend:
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), transport=self._transport)
         if self.speak:
             self._ack_task = asyncio.create_task(self._ack_audio())
+        if self.stream:
+            await self._open_stream()
+
+    def stream_url(self) -> str:
+        base = self.speech_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+        return f"{base}/audio/transcriptions/stream?" + urlencode({"pcm": "1", "sr": str(STT_RATE)})
+
+    def _ws_connect(self, url: str) -> Awaitable[Any]:
+        return ws_connect(url, open_timeout=5, max_size=None, additional_headers=self._headers(self._speech_key))
+
+    async def _open_stream(self) -> None:
+        """Use the live stream only when the server says it reads PCM."""
+        ws = None
+        try:
+            ws = await asyncio.wait_for(self._stream_connect(self.stream_url()), 6)
+            started = json.loads(await asyncio.wait_for(ws.recv(), 6))
+            if started.get("type") == "session.started" and str(started.get("input_format", "")).startswith(
+                "audio/pcm"
+            ):
+                self._ws, ws = ws, None
+                self._ws_reader = asyncio.create_task(self._read_stream(self._ws))
+        except Exception:
+            pass  # batch speech-to-text
+        finally:
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+
+    async def _read_stream(self, ws: Any) -> None:
+        try:
+            async for msg in ws:
+                try:
+                    ev = json.loads(msg)
+                except (TypeError, ValueError):
+                    continue
+                if ev.get("type") == "final" and ev.get("final_kind") == "utterance":
+                    if text := str(ev.get("text") or "").strip():
+                        self._utterance(text)
+                elif ev.get("type") == "error":
+                    self._emit("error", text=f"speech-to-text: {ev.get('message') or 'error'}"[:200])
+        except Exception:
+            pass
+        if self._ws is ws:  # dropped, not closed by us: carry on with batch
+            self._ws = None
+            self._emit("error", text="live speech-to-text stream ended; using batch transcription")
 
     async def close(self) -> None:
         self._cancel_reply()
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.send(json.dumps({"type": "input_audio.end"}))
+                await ws.close()
+        if self._ws_reader is not None:
+            self._ws_reader.cancel()
         if self._ack_task is not None:
             self._ack_task.cancel()
         for t in list(self._stt_tasks):
@@ -175,7 +241,15 @@ class VoiceStudioBackend:
         return time.monotonic() < self._playing_until
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
-        for ev in self.vad.feed(resample_pcm16(pcm, rate, STT_RATE), emit_speech=False):
+        pcm = resample_pcm16(pcm, rate, STT_RATE)
+        if self._ws is not None:
+            # Half duplex: the stream hears silence while the reply plays.
+            heard = bytes(len(pcm)) if self.playing() and not self.barge_in else pcm
+            try:
+                await self._ws.send(heard)
+            except Exception:
+                self._ws = None  # the reader reports it; batch from here on
+        for ev in self.vad.feed(pcm, emit_speech=False):
             if ev.kind == "start":
                 if self.playing() or (self._reply is not None and not self._reply.done()):
                     if not self.barge_in and self.playing():
@@ -186,6 +260,8 @@ class VoiceStudioBackend:
                 self._emit("activity", active=True)
             elif ev.kind == "end":
                 self._emit("activity", active=False)
+                if self._ws is not None:
+                    continue  # the stream's own final answers
                 task = asyncio.create_task(self._transcribe(ev.pcm))
                 self._stt_tasks.add(task)
                 task.add_done_callback(self._stt_tasks.discard)
@@ -198,8 +274,10 @@ class VoiceStudioBackend:
         except Exception as exc:
             self._emit("error", text=f"speech-to-text failed: {type(exc).__name__}: {exc}"[:200])
             return
-        if not text:
-            return
+        if text:
+            self._utterance(text)
+
+    def _utterance(self, text: str) -> None:
         self._emit("transcript_in", text=text, final=True)
         self._history.append({"role": "user", "content": text})
         self._start_reply()
@@ -427,4 +505,5 @@ def create(model: str, config, **kw) -> VoiceStudioBackend:
         reasoning_effort=getattr(config, "reasoning_effort", ""),
         silence_ms=max(500, int(kw.get("silence_ms") or 0)),
         barge_in=os.environ.get("FREEFALL_VOICESTUDIO_BARGE_IN") == "1",
+        stream=os.environ.get("FREEFALL_VOICESTUDIO_STREAM") != "0",
     )

@@ -222,3 +222,105 @@ def test_make_backend_reads_the_gateway_and_speech_addresses(monkeypatch):
     )
     assert b.stt.base_url == "https://speech.test/v1" and not b.stt.key_missing
     assert b.vad.hangover_ms == 500
+
+
+class FakeStream:
+    """The live STT WebSocket: `started` first, then whatever `say` queues."""
+
+    def __init__(self, input_format):
+        self.inbox = asyncio.Queue()
+        self.inbox.put_nowait(json.dumps({"type": "session.started", "input_format": input_format}))
+        self.sent = []
+        self.closed = False
+
+    async def recv(self):
+        return await self.inbox.get()
+
+    async def send(self, data):
+        self.sent.append(data)
+
+    async def close(self):
+        self.closed = True
+        self.inbox.put_nowait(None)
+
+    def say(self, event):
+        self.inbox.put_nowait(json.dumps(event))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        msg = await self.inbox.get()
+        if msg is None:
+            raise StopAsyncIteration
+        return msg
+
+
+def streaming(servers, stream, **kw):
+    urls = []
+
+    async def connect(url):
+        urls.append(url)
+        return stream
+
+    return backend(servers, stream_connect=connect, **kw), urls
+
+
+def test_the_live_stream_is_used_when_it_reads_pcm():
+    async def run():
+        servers = Servers([{"content": "It is a text editor with one line."}])
+        stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
+        b, urls = streaming(servers, stream)
+        b.stt.transcribe = AsyncMock(return_value="unused")
+        await b.connect("sys", [])
+        voice = loud(0.5) + quiet(1.0)
+        for i in range(0, len(voice), 4800):
+            await b.send_audio(voice[i : i + 4800], 24000)
+        stream.say({"type": "partial", "text": "what is"})
+        stream.say({"type": "final", "final_kind": "utterance", "text": " what is this "})
+        events = await collect(b)
+        await b.close()
+        return servers, b, stream, urls, events
+
+    servers, b, stream, urls, events = asyncio.run(run())
+    assert urls == ["wss://speech.test/v1/audio/transcriptions/stream?pcm=1&sr=16000"]
+    # Every microphone chunk went to the stream at 16 kHz; no batch request.
+    assert sum(len(x) for x in stream.sent if isinstance(x, bytes)) == len(loud(0.5) + quiet(1.0)) * 2 // 3
+    b.stt.transcribe.assert_not_called()
+    assert [e.text for e in events if e.kind == "transcript_in"] == ["what is this"]
+    assert servers.chat_bodies[0]["messages"][-1] == {"role": "user", "content": "what is this"}
+    assert json.loads(stream.sent[-1]) == {"type": "input_audio.end"} and stream.closed
+
+
+def test_a_stream_that_cannot_read_pcm_falls_back_to_batch():
+    async def run():
+        stream = FakeStream("audio/webm;codecs=opus")
+        b, _ = streaming(Servers([{"content": "Hi there, ready when you are."}]), stream)
+        b.stt.transcribe = AsyncMock(return_value="hello")
+        await b.connect("sys", [])
+        for chunk in (quiet(0.5), loud(0.8), quiet(1.0)):
+            for i in range(0, len(chunk), 4800):
+                await b.send_audio(chunk[i : i + 4800], 24000)
+        events = await collect(b)
+        await b.close()
+        return b, stream, events
+
+    b, stream, events = asyncio.run(run())
+    assert stream.closed and stream.sent == []
+    b.stt.transcribe.assert_called_once()
+    assert [e.text for e in events if e.kind == "transcript_in"] == ["hello"]
+
+
+def test_the_stream_hears_silence_while_the_reply_plays():
+    async def run():
+        stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
+        b, _ = streaming(Servers(), stream)
+        await b.connect("sys", [])
+        b._playing_until = time.monotonic() + 10
+        await b.send_audio(loud(0.1), 24000)
+        await b.close()
+        return stream
+
+    stream = asyncio.run(run())
+    audio = [x for x in stream.sent if isinstance(x, bytes)]
+    assert len(audio) == 1 and audio[0] == bytes(len(audio[0]))
