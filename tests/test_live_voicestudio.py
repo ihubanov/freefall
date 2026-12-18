@@ -350,27 +350,32 @@ def test_a_silent_stream_falls_back_to_batch_and_its_late_final_is_dropped():
     assert [e.text for e in second if e.kind == "transcript_in"] == ["next question"]
 
 
-def test_a_settled_partial_answers_when_the_final_lags():
+def test_a_partial_after_the_end_of_speech_answers_when_no_final_comes():
     async def run():
         servers = Servers([{"content": "It is a text editor."}], [{"content": "Yes, I can hear you."}])
         stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
         b, _ = streaming(servers, stream)
-        b.partial_settle_s = 0.1
+        b.partial_after_s = 0.0
         b.stt.transcribe = AsyncMock(return_value="unused")
         await b.connect("sys", [])
+        # A partial from before the user stopped never counts.
+        stream.say({"type": "partial", "text": "what is"})
+        await asyncio.sleep(0.05)
+        for chunk in (loud(0.8), quiet(1.0)):
+            for i in range(0, len(chunk), 4800):
+                await b.send_audio(chunk[i : i + 4800], 24000)
+        await asyncio.sleep(0.2)
         stream.say({"type": "partial", "text": "what is this"})
-        for chunk in (loud(0.8), quiet(1.0)):
-            for i in range(0, len(chunk), 4800):
-                await b.send_audio(chunk[i : i + 4800], 24000)
         first = await collect(b)
-        # The stream keeps growing the same partial, then sends a late final
-        # for all of it: only the new words are a new question.
-        stream.say({"type": "partial", "text": "what is this do you hear me"})
+        # The next partial re-transcribes the whole session, with other case
+        # and punctuation: only the new words are a new question.
+        await asyncio.sleep(0.2)  # the first reply's 0.1 s of speech is over
         for chunk in (loud(0.8), quiet(1.0)):
             for i in range(0, len(chunk), 4800):
                 await b.send_audio(chunk[i : i + 4800], 24000)
+        stream.say({"type": "partial", "text": "What is this? Do you hear me?"})
         second = await collect(b)
-        stream.say({"type": "final", "final_kind": "utterance", "text": "what is this do you hear me"})
+        stream.say({"type": "final", "final_kind": "utterance", "text": "What is this? Do you hear me?"})
         await asyncio.sleep(0.1)
         await b.close()
         return b, servers, first, second
@@ -378,5 +383,5 @@ def test_a_settled_partial_answers_when_the_final_lags():
     b, servers, first, second = asyncio.run(run())
     b.stt.transcribe.assert_not_called()
     assert [e.text for e in first if e.kind == "transcript_in"] == ["what is this"]
-    assert [e.text for e in second if e.kind == "transcript_in"] == ["do you hear me"]
+    assert [e.text for e in second if e.kind == "transcript_in"] == ["Do you hear me?"]
     assert len(servers.chat_bodies) == 2

@@ -60,10 +60,13 @@ ACK = "One moment."
 # before sending that utterance to the batch endpoint instead (the stream can
 # miss audio, e.g. while VoiceStudio loads its model after a restart).
 STREAM_GRACE_S = 4.0
-# The stream's own end of utterance can lag many seconds behind its partials.
-# After the user stops, a partial that has stayed the same this long is taken
-# as the utterance, and the stream's final for it is dropped when it comes.
-PARTIAL_SETTLE_S = 0.8
+# The stream may send no utterance final while audio keeps flowing (the
+# Whisper path re-transcribes the whole session about every 2 s as a partial
+# and finalizes only when bytes stop). So after the user stops, the first
+# partial that comes this long after the end of speech is taken as the
+# utterance (its words not answered yet); the stream's final is then dropped.
+PARTIAL_AFTER_S = 0.4
+WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
 VOICE_PROMPT = (
     "\n\nYou talk with the user by voice: your text replies are spoken aloud. Answer in one or two short "
     "sentences, without lists, markdown, code or coordinates. Act with tools when the user asks you to do "
@@ -150,7 +153,7 @@ class VoiceStudioBackend:
         self._answered = 0
         self._skip_finals = 0
         self.stream_grace_s = STREAM_GRACE_S
-        self.partial_settle_s = PARTIAL_SETTLE_S
+        self.partial_after_s = PARTIAL_AFTER_S
         # The stream's running text, when it last changed, and how much of it
         # was already answered as an utterance (partials grow until a final).
         self._partial = ""
@@ -303,13 +306,14 @@ class VoiceStudioBackend:
                 task.add_done_callback(self._stt_tasks.discard)
 
     def _fresh_partial(self) -> str:
-        """The part of the running partial not answered yet."""
-        text, used = self._partial, self._partial_used
-        if used and text.startswith(used):
-            text = text[len(used) :]
-        elif used and text == used:
-            text = ""
-        return text.strip()
+        """The words of the running partial after those already answered.
+        Each partial is a fresh transcription, so earlier words can come back
+        with other case or punctuation: words are compared, not characters."""
+        used = len(WORD.findall(self._partial_used))
+        spans = [m.start() for m in WORD.finditer(self._partial)]
+        if used >= len(spans):
+            return ""
+        return self._partial[spans[used] :].strip() if used else self._partial.strip()
 
     async def _await_stream(self, n: int, pcm: bytes) -> None:
         """The stream should answer utterance `n`; if it stays silent, batch."""
@@ -318,9 +322,8 @@ class VoiceStudioBackend:
         while time.monotonic() < deadline:
             if self._answered >= n or self._ws is None:
                 break
-            now = time.monotonic()
-            settled = min(now - start, now - self._partial_at) >= self.partial_settle_s
-            if settled and (text := self._fresh_partial()):
+            fresh_enough = self._partial_at >= start + self.partial_after_s
+            if fresh_enough and (text := self._fresh_partial()):
                 self._answered = n
                 self._partial_used = self._partial
                 self._utterance(text)
