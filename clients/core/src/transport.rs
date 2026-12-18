@@ -68,12 +68,34 @@ impl WsTransport {
     }
 }
 
+/// A signal arrived during the system call (os error 4): nothing is lost,
+/// the call is simply made again. Child processes (the confirm dialog, the
+/// Live mode audio tools) end with SIGCHLD.
+fn interrupted(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(e) if e.kind() == ErrorKind::Interrupted)
+}
+
+impl WsTransport {
+    /// Send, finishing a write a signal interrupted: the frame is already
+    /// queued in tungstenite, so only the flush is repeated.
+    fn send_message(&mut self, m: Message) -> Result<(), String> {
+        let mut result = self.ws.send(m);
+        for _ in 0..100 {
+            match &result {
+                Err(e) if interrupted(e) => result = self.ws.flush(),
+                _ => break,
+            }
+        }
+        result.map_err(|e| e.to_string())
+    }
+}
+
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
-        self.ws.send(Message::text(text)).map_err(|e| e.to_string())
+        self.send_message(Message::text(text))
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
+        self.send_message(Message::binary(bytes))
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
         self.ws
@@ -86,8 +108,13 @@ impl Transport for WsTransport {
                 Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
                 Ok(Message::Close(_)) => Ok(Some(Incoming::Closed)),
                 Ok(_) => continue, // ping/pong: tungstenite answers on the next write
-                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    Ok(None)
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(None) // nothing yet; a signal (os error 4) loses no data either
                 }
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                     Ok(Some(Incoming::Closed))
@@ -130,6 +157,15 @@ impl Transport for MemTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signal_during_a_call_is_not_an_error() {
+        let eintr = tungstenite::Error::Io(std::io::Error::from(ErrorKind::Interrupted));
+        assert!(interrupted(&eintr));
+        assert!(!interrupted(&tungstenite::Error::ConnectionClosed));
+        let reset = tungstenite::Error::Io(std::io::Error::from(ErrorKind::ConnectionReset));
+        assert!(!interrupted(&reset));
+    }
 
     #[test]
     fn only_loopback_brains() {
