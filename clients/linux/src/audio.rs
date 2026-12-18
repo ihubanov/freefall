@@ -35,7 +35,9 @@ pub struct PwAudio {
 
 fn pw(tool: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(tool);
-    c.args(["--rate", RATE, "--channels", "1", "--format", "s16"])
+    // --raw: without it pw-play guesses a file format from stdin (and fails),
+    // and pw-record writes a file header before the samples.
+    c.args(["--raw", "--rate", RATE, "--channels", "1", "--format", "s16"])
         .args(args)
         .arg("-")
         // The AppImage's own libraries must not leak into the system's PipeWire.
@@ -175,6 +177,7 @@ mod tests {
         assert_eq!(
             args,
             [
+                "--raw",
                 "--rate",
                 "24000",
                 "--channels",
