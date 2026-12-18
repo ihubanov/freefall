@@ -14,7 +14,7 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live import make_backend
 from freefall.live.agent import TOOLS
-from freefall.live.voicestudio import ACK, VoiceStudioBackend, split_sentences, spoken
+from freefall.live.voicestudio import ACK, ECHO_START_S, VoiceStudioBackend, split_sentences, spoken
 from freefall.types import Frame
 
 PCM = b"\x01\x00" * 2400  # 0.1 s of 24 kHz speech audio
@@ -36,14 +36,20 @@ class Servers:
         self.replies = list(replies)
         self.chat_bodies = []
         self.speech_inputs = []
+        self.speech_voices = []
+
+    voices: list = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/audio/voices"):
+            return httpx.Response(200, json={"voices": self.voices})
         body = json.loads(request.content)
         if request.url.path.endswith("/chat/completions"):
             self.chat_bodies.append(body)
             return httpx.Response(200, content=sse(*self.replies.pop(0)))
         if request.url.path.endswith("/audio/speech"):
             self.speech_inputs.append(body["input"])
+            self.speech_voices.append(body.get("voice"))
             return httpx.Response(200, content=PCM)
         return httpx.Response(404)
 
@@ -370,7 +376,7 @@ def test_a_partial_after_the_end_of_speech_answers_when_no_final_comes():
         first = await collect(b)
         # The next partial re-transcribes the whole session, with other case
         # and punctuation: only the new words are a new question.
-        await asyncio.sleep(0.2)  # the first reply's 0.1 s of speech is over
+        await asyncio.sleep(1.0)  # the first reply's speech and the echo mute are over
         for chunk in (loud(0.8), quiet(1.0)):
             for i in range(0, len(chunk), 4800):
                 await b.send_audio(chunk[i : i + 4800], 24000)
@@ -410,3 +416,62 @@ def test_a_prompt_final_wins_over_the_partial():
     b, events = asyncio.run(run())
     b.stt.transcribe.assert_not_called()
     assert [e.text for e in events if e.kind == "transcript_in"] == ["What is this?"]
+
+
+def test_the_agents_own_words_from_the_speakers_are_not_the_user():
+    async def run():
+        servers = Servers([{"content": "Closing it now for you."}])
+        stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
+        b, _ = streaming(servers, stream)
+        b.stt.transcribe = AsyncMock(return_value="unused")
+        await b.connect("sys", [])
+        b._said("Why did the text editor go to therapy? It had too many unresolved issues.")
+        b._said("Want me to close it or clear it out?")
+        b._said("One moment.")
+        b._heard_at = time.monotonic()  # heard right as the microphone opened
+        stream.say({"type": "final", "final_kind": "utterance", "text": "issues."})
+        stream.say({"type": "final", "final_kind": "utterance", "text": "One moment"})
+        # Words from the middle of a reply are the user answering it.
+        stream.say({"type": "final", "final_kind": "utterance", "text": "Close it."})
+        events = await collect(b)
+        await b.close()
+        return events
+
+    events = asyncio.run(run())
+    assert [e.text for e in events if e.kind == "transcript_in"] == ["Close it."]
+
+
+def test_the_agents_last_words_said_later_are_the_user():
+    b = VoiceStudioBackend(chat_base_url="https://chat.test/v1", speech_base_url="https://speech.test/v1")
+    b._said("Want me to close it or clear it out?")
+    b._heard_at = time.monotonic() + ECHO_START_S + 1.0  # well after the microphone opened
+    assert not b._is_echo("Clear it out.")
+    b._heard_at = time.monotonic()
+    assert b._is_echo("Clear it out.")
+
+
+def test_the_microphone_stays_muted_a_moment_after_playback():
+    b = VoiceStudioBackend(chat_base_url="https://chat.test/v1", speech_base_url="https://speech.test/v1")
+    b._playing_until = time.monotonic() - 0.3
+    assert b.playing()
+    b._playing_until = time.monotonic() - 1.0
+    assert not b.playing()
+
+
+def test_every_reply_uses_the_same_voice_profile():
+    async def run(voices, **kw):
+        servers = Servers()
+        servers.voices = voices
+        b = backend(servers, **kw)
+        await b.connect("sys", [])
+        await b._ack_task
+        await b.close()
+        return b.voice, servers.speech_voices
+
+    aliases = [{"voice_id": "alloy", "type": "openai_alias"}]
+    profile = {"voice_id": "demo0001", "type": "profile", "language": "English"}
+    assert asyncio.run(run([*aliases, profile])) == ("demo0001", ["demo0001"])
+    # No profile on the server: its default.
+    assert asyncio.run(run(aliases)) == ("default", ["default"])
+    # A voice the user chose is kept.
+    assert asyncio.run(run([profile], voice="nova")) == ("nova", ["nova"])

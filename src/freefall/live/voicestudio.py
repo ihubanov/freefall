@@ -69,6 +69,14 @@ PARTIAL_AFTER_S = 0.4
 # A final is the stream's settled text: wait this long after the end of
 # speech for one before a partial answers instead.
 FINAL_WAIT_S = 3.0
+# The client plays the voice a little after the brain sends it, so the
+# microphone stays muted this long after the estimated end of playback.
+ECHO_TAIL_S = 0.8
+# A heard utterance is the agent's own voice from the speakers when it is
+# the last words of something it said, it started within ECHO_START_S of the
+# microphone opening again, and it came within ECHO_WINDOW_S of that.
+ECHO_START_S = 1.0
+ECHO_WINDOW_S = 6.0
 WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
 VOICE_PROMPT = (
     "\n\nYou talk with the user by voice: your text replies are spoken aloud. Answer in one or two short "
@@ -119,7 +127,7 @@ class VoiceStudioBackend:
         speech_key: str | None = None,
         stt_model: str = "whisper-1",
         tts_model: str = "omnivoice",
-        voice: str = "default",
+        voice: str = "",
         language: str = "",
         reasoning_effort: str = "",
         silence_ms: int = 500,
@@ -174,6 +182,9 @@ class VoiceStudioBackend:
         self._results: dict[str, asyncio.Future] = {}
         # Until when the client is still playing the reply (monotonic seconds).
         self._playing_until = 0.0
+        # What the agent said lately, with when its playback ends.
+        self._spoken: list[tuple[str, float]] = []
+        self._heard_at = 0.0  # when the user last started talking (local VAD)
         self._ack_pcm: bytes | None = None
         self._ack_task: asyncio.Task | None = None
         self.frames_sent = 0
@@ -187,10 +198,26 @@ class VoiceStudioBackend:
             for t in tools
         ]
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0), transport=self._transport)
+        if self.speak and not self.voice:
+            self.voice = await self._pick_voice()
         if self.speak:
             self._ack_task = asyncio.create_task(self._ack_audio())
         if self.stream:
             await self._open_stream()
+
+    async def _pick_voice(self) -> str:
+        """The first voice profile the server has. Its other names (the
+        OpenAI aliases, "default") make up a new voice for each request."""
+        assert self._http is not None
+        try:
+            r = await self._http.get(f"{self.speech_url}/audio/voices", headers=self._headers(self._speech_key))
+            r.raise_for_status()
+            for v in r.json().get("voices") or ():
+                if v.get("type") == "profile" and v.get("voice_id"):
+                    return str(v["voice_id"])
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+        return "default"
 
     def stream_url(self) -> str:
         base = self.speech_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
@@ -279,7 +306,28 @@ class VoiceStudioBackend:
 
     # ------------------------------------------------------------------ input
     def playing(self) -> bool:
-        return time.monotonic() < self._playing_until
+        return time.monotonic() < self._playing_until + ECHO_TAIL_S
+
+    def _said(self, text: str) -> None:
+        now = time.monotonic()
+        self._spoken = [(t, end) for t, end in self._spoken if end + ECHO_WINDOW_S > now]
+        self._spoken.append((text, max(now, self._playing_until)))
+
+    def _is_echo(self, text: str) -> bool:
+        """Whether `text` is the tail of the agent's own words, heard as the
+        microphone opened again (only a tail can outlast the mute)."""
+        heard = [w.lower() for w in WORD.findall(text)]
+        if not heard:
+            return False
+        now = time.monotonic()
+        for said, end in self._spoken:
+            opened = end + ECHO_TAIL_S
+            if now > opened + ECHO_WINDOW_S or self._heard_at - opened > ECHO_START_S:
+                continue
+            words = [w.lower() for w in WORD.findall(said)]
+            if words[-len(heard) :] == heard:
+                return True
+        return False
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         pcm = resample_pcm16(pcm, rate, STT_RATE)
@@ -298,6 +346,7 @@ class VoiceStudioBackend:
                         self.vad = EnergyVAD(rate=STT_RATE, hangover_ms=self.vad.hangover_ms)
                         return
                     self._interrupt()
+                self._heard_at = time.monotonic()
                 self._emit("activity", active=True)
             elif ev.kind == "end":
                 self._emit("activity", active=False)
@@ -353,6 +402,8 @@ class VoiceStudioBackend:
             self._utterance(text)
 
     def _utterance(self, text: str) -> None:
+        if self._is_echo(text):
+            return  # the speakers, not the user
         self._emit("transcript_in", text=text, final=True)
         self._history.append({"role": "user", "content": text})
         self._start_reply()
@@ -528,6 +579,7 @@ class VoiceStudioBackend:
         if self._ack_pcm:
             self._emit("transcript_out", text=ACK + " ")
             self._play(self._ack_pcm)
+            self._said(ACK)
 
     async def _tts(self, text: str) -> AsyncIterator[bytes]:
         """Speech for `text` as PCM16 24 kHz chunks of whole samples; nothing
@@ -565,6 +617,7 @@ class VoiceStudioBackend:
             if self.speak and (say := spoken(sentence)):
                 async for chunk in self._tts(say):
                     self._play(chunk)
+                self._said(say)
 
 
 def create(model: str, config, **kw) -> VoiceStudioBackend:
@@ -575,7 +628,8 @@ def create(model: str, config, **kw) -> VoiceStudioBackend:
         chat_key=config.api_key("vllm"),
         speech_base_url=config.base_url("voicestudio"),
         speech_key=config.api_key("voicestudio"),
-        voice=os.environ.get("FREEFALL_VOICESTUDIO_VOICE", "default"),
+        # Empty: the server's first voice profile, so every reply sounds the same.
+        voice=os.environ.get("FREEFALL_VOICESTUDIO_VOICE", ""),
         language=language or "en",
         reasoning_effort=getattr(config, "reasoning_effort", ""),
         silence_ms=max(500, int(kw.get("silence_ms") or 0)),
