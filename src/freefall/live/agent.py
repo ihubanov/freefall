@@ -251,6 +251,8 @@ class LiveAgent:
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
+        if getattr(backend, "speak_follows_client", False):
+            backend.speak = speak  # a cascaded backend skips text-to-speech nobody hears
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []

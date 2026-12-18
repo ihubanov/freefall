@@ -117,7 +117,7 @@ def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
 
 # Local OpenAI-compatible servers (LiteLLM, vLLM, faster-whisper-server, ...)
 # often run without a key, like the openai-compatible planner provider.
-KEYLESS_VENDORS = {"openai-compatible"}
+KEYLESS_VENDORS = {"openai-compatible", "voicestudio"}
 
 
 class OpenAITranscription:

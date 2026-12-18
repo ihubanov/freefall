@@ -33,7 +33,10 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
-    "hunch": ["HUNCH_API_KEY"],  # optional: only when the Hunch server sets HUNCH_API_KEYS
+    "hunch": ["HUNCH_API_KEY"],
+    # Both optional: a self-hosted gateway and VoiceStudio may take no key.
+    "vllm": ["VLLM_API_KEY"],
+    "voicestudio": ["VOICESTUDIO_API_KEY"],  # optional: only when the Hunch server sets HUNCH_API_KEYS
     "dashscope": ["DASHSCOPE_API_KEY"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],

@@ -1,0 +1,224 @@
+"""The VoiceStudio cascaded live backend, against fake HTTP servers (no network)."""
+
+import array
+import asyncio
+import json
+import math
+import time
+from io import BytesIO
+from unittest.mock import AsyncMock
+
+import httpx
+from PIL import Image
+
+from freefall.config import Config
+from freefall.live import make_backend
+from freefall.live.agent import TOOLS
+from freefall.live.voicestudio import ACK, VoiceStudioBackend, split_sentences, spoken
+from freefall.types import Frame
+
+PCM = b"\x01\x00" * 2400  # 0.1 s of 24 kHz speech audio
+
+
+def sse(*chunks):
+    lines = [f"data: {json.dumps({'choices': [{'delta': c}]})}" for c in chunks]
+    return ("\n\n".join([*lines, "data: [DONE]"]) + "\n\n").encode()
+
+
+def tool_call(name, args, call_id="call_1"):
+    return {"tool_calls": [{"index": 0, "id": call_id, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+class Servers:
+    """Chat answers in order from `replies`; speech returns PCM for any text."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.chat_bodies = []
+        self.speech_inputs = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path.endswith("/chat/completions"):
+            self.chat_bodies.append(body)
+            return httpx.Response(200, content=sse(*self.replies.pop(0)))
+        if request.url.path.endswith("/audio/speech"):
+            self.speech_inputs.append(body["input"])
+            return httpx.Response(200, content=PCM)
+        return httpx.Response(404)
+
+
+def backend(servers, **kw):
+    return VoiceStudioBackend(
+        "chat-model",
+        chat_base_url="http://chat.test/v1",
+        speech_base_url="https://speech.test/v1",
+        transport=httpx.MockTransport(servers),
+        **kw,
+    )
+
+
+def jpeg():
+    b = BytesIO()
+    Image.new("RGB", (64, 40), "black").save(b, "JPEG")
+    return b.getvalue()
+
+
+async def collect(b, until="turn_complete", on_tool=None):
+    out = []
+    async with asyncio.timeout(5):
+        async for ev in b.events():
+            out.append(ev)
+            if ev.kind == "tool_call" and on_tool:
+                await on_tool(ev)
+            if ev.kind == until:
+                return out
+    return out
+
+
+def test_sentences_wait_for_an_end_and_short_pieces_join_the_next():
+    assert split_sentences("Sure. I opened the search field. Now typ") == (
+        ["Sure. I opened the search field."],
+        "Now typ",
+    )
+    assert split_sentences("Done") == ([], "Done")
+    assert split_sentences("Done", final=True) == (["Done"], "")
+    assert split_sentences("First line of text\nsecond") == (["First line of text"], "second")
+
+
+def test_spoken_text_has_no_markdown():
+    assert spoken("**Done**: see [the docs](https://x.test) `now`") == "Done : see the docs now"
+
+
+def test_a_turn_acts_then_speaks_with_the_newest_screen():
+    async def run():
+        servers = Servers(
+            [tool_call("act", {"lines": ['click @"Search"']})],
+            [{"content": "I clicked "}, {"content": "the search field. "}, {"content": "Anything else?"}],
+        )
+        b = backend(servers)
+        await b.connect("You are Freefall.", TOOLS)
+        await b.send_frame(Frame(jpeg=jpeg(), width=64, height=40, t=0.0))
+        await b.send_text("click search")
+
+        async def answer(ev):
+            assert (ev.name, ev.args) == ("act", {"lines": ['click @"Search"']})
+            await b.send_tool_result(ev.call_id, ev.name, {"ok": True})
+
+        events = await collect(b, on_tool=answer)
+        await b.close()
+        return servers, b, events
+
+    servers, b, events = asyncio.run(run())
+    kinds = [e.kind for e in events]
+    assert kinds.index("tool_call") < kinds.index("turn_complete")
+    text = "".join(e.text for e in events if e.kind == "transcript_out")
+    assert text == f"{ACK} I clicked the search field. Anything else?"
+    # The acknowledgement (made at connect) and one request per sentence.
+    assert servers.speech_inputs == [ACK, "I clicked the search field.", "Anything else?"]
+    assert sum(len(e.audio) for e in events if e.kind == "audio_out") == 3 * len(PCM)
+    first, second = servers.chat_bodies
+    assert first["model"] == "chat-model" and first["stream"] is True
+    assert [t["function"]["name"] for t in first["tools"]] == [t.name for t in TOOLS]
+    user = first["messages"][-1]
+    assert user["role"] == "user" and user["content"][0] == {"type": "text", "text": "click search"}
+    assert user["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    # The second round carries the call and its result, and the screen only once.
+    roles = [m["role"] for m in second["messages"]]
+    assert roles == ["system", "user", "assistant", "tool"]
+    assert second["messages"][2]["tool_calls"][0]["function"]["name"] == "act"
+    assert json.loads(second["messages"][3]["content"]) == {"ok": True}
+
+
+def test_no_speech_requests_when_the_client_does_not_play_them():
+    async def run():
+        servers = Servers([{"content": "Hello there, how can I help?"}])
+        b = backend(servers, speak=False)
+        await b.connect("sys", [])
+        await b.send_text("hi")
+        events = await collect(b)
+        await b.close()
+        return servers, events
+
+    servers, events = asyncio.run(run())
+    assert servers.speech_inputs == []
+    assert not [e for e in events if e.kind == "audio_out"]
+    assert "".join(e.text for e in events if e.kind == "transcript_out") == "Hello there, how can I help?"
+
+
+def loud(seconds, rate=24000):
+    n = int(seconds * rate)
+    return array.array("h", (int(0.3 * 32767 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(n))).tobytes()
+
+
+def quiet(seconds, rate=24000):
+    return b"\0" * (int(seconds * rate) * 2)
+
+
+def test_an_utterance_is_transcribed_and_answered():
+    async def run():
+        servers = Servers([{"content": "Hi! What should I open?"}])
+        b = backend(servers)
+        b.stt.transcribe = AsyncMock(return_value="hello freefall")
+        await b.connect("sys", [])
+        for chunk in (quiet(0.5), loud(0.8), quiet(1.0)):
+            for i in range(0, len(chunk), 4800):
+                await b.send_audio(chunk[i : i + 4800], 24000)
+        events = await collect(b)
+        await b.close()
+        return servers, b, events
+
+    servers, b, events = asyncio.run(run())
+    activity = [e.active for e in events if e.kind == "activity"]
+    assert activity == [True, False]
+    assert [(e.text, e.final) for e in events if e.kind == "transcript_in"] == [("hello freefall", True)]
+    pcm, rate = b.stt.transcribe.call_args.args
+    assert rate == 16000 and len(pcm) > 16000 * 2 * 0.5
+    assert servers.chat_bodies[0]["messages"][-1] == {"role": "user", "content": "hello freefall"}
+
+
+def test_the_agents_own_voice_does_not_open_an_utterance():
+    async def run():
+        b = backend(Servers())
+        b.stt.transcribe = AsyncMock(return_value="echo")
+        await b.connect("sys", [])
+        b._playing_until = time.monotonic() + 10  # the reply is still playing
+        voice = loud(1.0)
+        for i in range(0, len(voice), 4800):
+            await b.send_audio(voice[i : i + 4800], 24000)
+        await b.close()
+        return b, [e async for e in b.events()]
+
+    b, events = asyncio.run(run())
+    assert [e.kind for e in events] == ["closed"]
+    b.stt.transcribe.assert_not_called()
+
+
+def test_barge_in_stops_the_reply_when_turned_on():
+    async def run():
+        b = backend(Servers(), barge_in=True)
+        await b.connect("sys", [])
+        b._playing_until = time.monotonic() + 10
+        voice = loud(0.5)
+        for i in range(0, len(voice), 4800):
+            await b.send_audio(voice[i : i + 4800], 24000)
+        await b.close()
+        return b, [e async for e in b.events()]
+
+    b, events = asyncio.run(run())
+    assert [e.kind for e in events][:2] == ["interrupted", "activity"]
+    assert not b.playing()
+
+
+def test_make_backend_reads_the_gateway_and_speech_addresses(monkeypatch):
+    monkeypatch.setenv("FREEFALL_VLLM_BASE_URL", "https://gateway.test/v1")
+    monkeypatch.setenv("FREEFALL_VOICESTUDIO_BASE_URL", "https://speech.test/v1")
+    monkeypatch.delenv("VOICESTUDIO_API_KEY", raising=False)
+    b = make_backend("voicestudio:some/model", Config(), silence_ms=300)
+    assert (b.name, b.chat_url, b.speech_url) == (
+        "voicestudio:some/model",
+        "https://gateway.test/v1",
+        "https://speech.test/v1",
+    )
+    assert b.stt.base_url == "https://speech.test/v1" and not b.stt.key_missing
+    assert b.vad.hangover_ms == 500

@@ -36,6 +36,7 @@ LIVE_VENDORS = {
     "qwen": "qwen",
     "qwen-omni": "qwen",
     "dashscope": "qwen",
+    "voicestudio": "voicestudio",
     "fake": "fake",
 }
 
