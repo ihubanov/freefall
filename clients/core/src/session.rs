@@ -58,6 +58,17 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// headless one refuses.
 pub type ConfirmAsker = Box<dyn FnMut(&str, f64) -> Receiver<Option<bool>>>;
 
+/// Microphone and speaker for Live mode: PCM16 24 kHz mono both ways. The
+/// microphone is read only while a live session runs.
+pub trait AudioIo {
+    /// Microphone audio captured since the last call (never blocks).
+    fn take_mic(&mut self) -> Vec<Vec<u8>>;
+    /// Queue the agent's voice for playback (never blocks).
+    fn play(&mut self, pcm: &[u8]);
+    /// Drop what is still queued or playing (the user interrupted).
+    fn stop_playback(&mut self);
+}
+
 /// A confirmation the user has not answered yet.
 struct PendingConfirm {
     confirm_id: String,
@@ -98,6 +109,13 @@ pub struct Client<T: Transport> {
     asker: Option<ConfirmAsker>,
     /// Dialogs open now, answered from `pump` as the user decides.
     confirms: Vec<PendingConfirm>,
+    audio: Option<Box<dyn AudioIo>>,
+    audio_seq: u32,
+    /// Live mode: on after `live.state on`, with the last error the brain gave.
+    pub live_on: bool,
+    pub live_error: Option<String>,
+    /// Finished live transcript lines, (role, text), not yet shown.
+    pub transcripts: Vec<(String, String)>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -129,6 +147,11 @@ impl<T: Transport> Client<T> {
             monitor: None,
             asker: None,
             confirms: Vec::new(),
+            audio: None,
+            audio_seq: 0,
+            live_on: false,
+            live_error: None,
+            transcripts: Vec::new(),
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -318,7 +341,13 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(b)) => {
+                // The agent's voice; other binary kinds never come from the brain.
+                if let (Ok((MediaKind::VoiceOut, _, _, pcm)), Some(audio)) = (media::decode(&b), self.audio.as_mut()) {
+                    audio.play(pcm);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -384,6 +413,24 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::LiveState(s) => {
+                self.live_on = s.on;
+                if let Some(e) = &s.error {
+                    self.live_error = Some(e.clone());
+                }
+            }
+            BrainEvent::LiveTranscript(t) => {
+                if t.r#final && !t.text.trim().is_empty() {
+                    self.transcripts.push((t.role.clone(), t.text.trim().to_string()));
+                }
+            }
+            BrainEvent::LiveActivity(a) => {
+                if a.interrupted
+                    && let Some(audio) = self.audio.as_mut()
+                {
+                    audio.stop_playback();
+                }
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -418,6 +465,44 @@ impl<T: Transport> Client<T> {
                 }
                 None => i += 1,
             }
+        }
+        Ok(())
+    }
+
+    /// Microphone and speaker for Live mode.
+    pub fn set_audio(&mut self, audio: Box<dyn AudioIo>) {
+        self.audio = Some(audio);
+    }
+
+    /// Ask the brain for a live session that speaks its replies.
+    pub fn start_live(&mut self) -> Result<(), String> {
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider: None,
+                speak: Some(self.audio.is_some()),
+            },
+        )
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Send the microphone audio captured since the last call, only while
+    /// the live session is on (nothing is sent before or after).
+    pub fn send_mic(&mut self) -> Result<(), String> {
+        let Some(audio) = self.audio.as_mut() else {
+            return Ok(());
+        };
+        let chunks = audio.take_mic();
+        if !self.live_on || self.stopped {
+            return Ok(());
+        }
+        for pcm in chunks {
+            self.audio_seq = self.audio_seq.wrapping_add(1);
+            let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, &pcm);
+            self.t.send_binary(frame)?;
         }
         Ok(())
     }

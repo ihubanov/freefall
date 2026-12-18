@@ -140,7 +140,7 @@ fn is_format(c: char) -> bool {
 }
 
 /// `name` in an absolute PATH entry (never empty, relative or current-folder entries).
-fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
     path.split(':')
         .filter(|dir| dir.starts_with('/'))
         .map(|dir| Path::new(dir).join(name))

@@ -211,6 +211,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
             if polls == 2 { vec![esc(1.0), esc(1.3)] } else { vec![] }
         }),
         confirm: None,
+        audio: None,
     };
     let out = freefall_client_core::runner::run_with("freefall-test/0.1", &a, fakes::backends(None).0, hooks).unwrap();
     assert!(out.iter().any(|l| l == "stopped: Esc pressed twice"), "{out:?}");

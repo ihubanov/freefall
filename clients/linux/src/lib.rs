@@ -28,6 +28,7 @@
 //! mapping, portal parsing) are pure and tested on any OS.
 
 pub mod atspi;
+pub mod audio;
 pub mod ax;
 pub mod confirm;
 pub mod display;
@@ -102,6 +103,12 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
         confirm: confirm::asker(),
+        // The microphone opens only for --live.
+        audio: if a.live {
+            Some(Box::new(audio::PwAudio::start()?))
+        } else {
+            None
+        },
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

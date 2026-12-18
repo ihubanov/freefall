@@ -27,6 +27,9 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Live mode: talk with the agent (microphone in, its voice out) for
+    /// `seconds`, instead of one typed task.
+    pub live: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +40,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        live: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,6 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--live" => a.live = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -69,8 +74,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--live]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -129,6 +133,8 @@ pub struct RunHooks {
     /// Asks the user on every confirmation (an on-screen dialog). None: a
     /// headless run, which denies every confirmation.
     pub confirm: Option<crate::session::ConfirmAsker>,
+    /// Microphone and speaker for `--live`. None: Live mode is refused.
+    pub audio: Option<Box<dyn crate::session::AudioIo>>,
 }
 
 impl RunHooks {
@@ -138,6 +144,7 @@ impl RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
             confirm: None,
+            audio: None,
         }
     }
 }
@@ -189,21 +196,31 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
+    if a.live && hooks.audio.is_none() {
+        return Err("--live needs a microphone and speaker, which this client does not have".into());
+    }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     if let Some(ask) = hooks.confirm {
         c.set_confirm_asker(ask);
     }
+    if let Some(audio) = hooks.audio {
+        c.set_audio(audio);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
-    let outcome = match &a.text {
-        None => Ok(()), // a connection check
-        Some(text) => {
-            c.send_text(text)?;
-            let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    let outcome = if a.live {
+        live_conversation(&mut c, a, &mut output)
+    } else {
+        match &a.text {
+            None => Ok(()), // a connection check
+            Some(text) => {
+                c.send_text(text)?;
+                let start = Instant::now();
+                wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+            }
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -226,6 +243,53 @@ pub fn run_with_output(
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
     }
+    outcome
+}
+
+/// Live mode: start the live session, then stream the microphone and play
+/// the agent's voice until `seconds` pass or the user presses Esc twice.
+/// Each finished line of the conversation goes to `output` as it comes.
+fn live_conversation<T: Transport>(c: &mut Client<T>, a: &Args, output: &mut impl FnMut(String)) -> Result<(), String> {
+    c.start_live()?;
+    if let Some(text) = &a.text {
+        c.send_text(text)?;
+    }
+    let start = Instant::now();
+    let budget = Duration::from_secs(a.seconds);
+    let mut last_frame = Duration::ZERO;
+    let mut announced = false;
+    let outcome = loop {
+        if start.elapsed() >= budget {
+            break Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            break Ok(());
+        }
+        c.pump(Duration::from_millis(50))?;
+        c.send_mic()?;
+        if c.live_on && !announced {
+            announced = true;
+            output("live: listening (talk now)".into());
+        }
+        for (role, text) in c.transcripts.drain(..) {
+            output(format!("{}: {text}", if role == "user" { "you" } else { "freefall" }));
+        }
+        if !c.live_on {
+            if let Some(e) = c.live_error.take() {
+                break Err(format!("live mode: {e}"));
+            }
+            if announced {
+                break Err("live mode ended".into());
+            }
+        }
+        let now = start.elapsed();
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = now;
+        }
+    };
+    let _ = c.stop_live();
     outcome
 }
 
@@ -333,6 +397,8 @@ mod tests {
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        assert!(parse_args(&s(&["--live", "--seconds", "60"])).unwrap().live);
+        assert!(!parse_args(&s(&[])).unwrap().live);
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))
                 .unwrap()
