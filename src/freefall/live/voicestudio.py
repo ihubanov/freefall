@@ -60,6 +60,10 @@ ACK = "One moment."
 # before sending that utterance to the batch endpoint instead (the stream can
 # miss audio, e.g. while VoiceStudio loads its model after a restart).
 STREAM_GRACE_S = 4.0
+# The stream's own end of utterance can lag many seconds behind its partials.
+# After the user stops, a partial that has stayed the same this long is taken
+# as the utterance, and the stream's final for it is dropped when it comes.
+PARTIAL_SETTLE_S = 0.8
 VOICE_PROMPT = (
     "\n\nYou talk with the user by voice: your text replies are spoken aloud. Answer in one or two short "
     "sentences, without lists, markdown, code or coordinates. Act with tools when the user asks you to do "
@@ -146,6 +150,12 @@ class VoiceStudioBackend:
         self._answered = 0
         self._skip_finals = 0
         self.stream_grace_s = STREAM_GRACE_S
+        self.partial_settle_s = PARTIAL_SETTLE_S
+        # The stream's running text, when it last changed, and how much of it
+        # was already answered as an utterance (partials grow until a final).
+        self._partial = ""
+        self._partial_at = 0.0
+        self._partial_used = ""
         self._http: httpx.AsyncClient | None = None
         self._q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._system = ""
@@ -209,9 +219,16 @@ class VoiceStudioBackend:
                     ev = json.loads(msg)
                 except (TypeError, ValueError):
                     continue
-                if ev.get("type") == "final" and ev.get("final_kind") == "utterance":
+                if ev.get("type") == "partial":
+                    text = str(ev.get("text") or "").strip()
+                    if text != self._partial:
+                        self._partial, self._partial_at = text, time.monotonic()
+                elif ev.get("type") == "final" and ev.get("final_kind") == "utterance":
+                    used, self._partial, self._partial_used = self._partial_used, "", ""
                     if not (text := str(ev.get("text") or "").strip()):
                         continue
+                    if used:
+                        continue  # answered from its partials already
                     if self._skip_finals:
                         self._skip_finals -= 1  # too late: batch answered it
                         continue
@@ -285,12 +302,29 @@ class VoiceStudioBackend:
                 self._stt_tasks.add(task)
                 task.add_done_callback(self._stt_tasks.discard)
 
+    def _fresh_partial(self) -> str:
+        """The part of the running partial not answered yet."""
+        text, used = self._partial, self._partial_used
+        if used and text.startswith(used):
+            text = text[len(used) :]
+        elif used and text == used:
+            text = ""
+        return text.strip()
+
     async def _await_stream(self, n: int, pcm: bytes) -> None:
         """The stream should answer utterance `n`; if it stays silent, batch."""
-        deadline = time.monotonic() + self.stream_grace_s
+        start = time.monotonic()
+        deadline = start + self.stream_grace_s
         while time.monotonic() < deadline:
             if self._answered >= n or self._ws is None:
                 break
+            now = time.monotonic()
+            settled = min(now - start, now - self._partial_at) >= self.partial_settle_s
+            if settled and (text := self._fresh_partial()):
+                self._answered = n
+                self._partial_used = self._partial
+                self._utterance(text)
+                return
             await asyncio.sleep(0.05)
         if self._answered >= n:
             return
