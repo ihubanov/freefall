@@ -186,8 +186,10 @@ class VoiceStudioBackend:
         """Use the live stream only when the server says it reads PCM."""
         ws = None
         try:
-            ws = await asyncio.wait_for(self._stream_connect(self.stream_url()), 6)
-            started = json.loads(await asyncio.wait_for(ws.recv(), 6))
+            async with asyncio.timeout(6):
+                ws = await self._stream_connect(self.stream_url())
+            async with asyncio.timeout(6):
+                started = json.loads(await ws.recv())
             if started.get("type") == "session.started" and str(started.get("input_format", "")).startswith(
                 "audio/pcm"
             ):
