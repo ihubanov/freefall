@@ -186,6 +186,58 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn the_indicator_follows_the_session() {
+    use freefall_client_core::session::{Indicator, Status};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    struct Seen(Rc<RefCell<Vec<Option<Status>>>>);
+    impl Indicator for Seen {
+        fn show(&mut self, s: Option<Status>) {
+            let mut v = self.0.borrow_mut();
+            if v.last() != Some(&s) {
+                v.push(s);
+            }
+        }
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.set_indicator(Box::new(Seen(seen.clone())));
+    assert_eq!(c.status(), Status::Working);
+    let (answer_tx, answer_rx) = mpsc::channel();
+    let mut answers = Some(answer_rx);
+    c.set_confirm_asker(Box::new(move |_: &str, _: f64| answers.take().unwrap()));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "x", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(c.status(), Status::Asking);
+    answer_tx.send(Some(false)).unwrap();
+    c.pump(Duration::from_millis(10)).unwrap();
+    brain.expect("confirm.reply");
+    brain.say("live.state", json!({"on": true}));
+    c.pump(T).unwrap();
+    brain.say("live.activity", json!({"who": "user", "active": true}));
+    c.pump(T).unwrap();
+    brain.say("live.activity", json!({"who": "user", "active": false}));
+    c.pump(T).unwrap();
+    c.hide_indicator();
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            Some(Status::Working),
+            Some(Status::Asking),
+            Some(Status::Working),
+            Some(Status::Listening),
+            Some(Status::Hearing),
+            Some(Status::Listening),
+            None
+        ]
+    );
+}
+
+#[test]
 fn an_open_dialog_does_not_block_the_session() {
     use std::sync::mpsc;
     let (mut c, mut brain, _h) = session(Mode::DryRun, false);

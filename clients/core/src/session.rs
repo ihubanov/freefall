@@ -69,6 +69,42 @@ pub trait AudioIo {
     fn stop_playback(&mut self);
 }
 
+/// What Freefall is doing, for an on-screen indicator the user can always see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// A task runs (not Live mode).
+    Working,
+    /// Live mode, waiting for the user to talk.
+    Listening,
+    /// Live mode, the user is talking.
+    Hearing,
+    /// The agent's voice is playing.
+    Speaking,
+    /// Commands run on the user's screen.
+    Acting,
+    /// A confirmation dialog waits for the user.
+    Asking,
+}
+
+impl Status {
+    pub fn text(self) -> &'static str {
+        match self {
+            Status::Working => "Freefall is working",
+            Status::Listening => "Freefall is listening",
+            Status::Hearing => "Freefall is hearing you",
+            Status::Speaking => "Freefall is speaking",
+            Status::Acting => "Freefall is acting",
+            Status::Asking => "Freefall is waiting for your answer",
+        }
+    }
+}
+
+/// Shows [`Status`] on screen while a session runs. `None` hides it.
+/// Called after every pump; it should do nothing when the status is unchanged.
+pub trait Indicator {
+    fn show(&mut self, status: Option<Status>);
+}
+
 /// A confirmation the user has not answered yet.
 struct PendingConfirm {
     confirm_id: String,
@@ -111,6 +147,11 @@ pub struct Client<T: Transport> {
     confirms: Vec<PendingConfirm>,
     audio: Option<Box<dyn AudioIo>>,
     audio_seq: u32,
+    indicator: Option<Box<dyn Indicator>>,
+    /// Live mode: the user is talking (from `live.activity`).
+    user_talking: bool,
+    /// When the agent's queued voice ends.
+    speaking_until: Option<Instant>,
     /// Live mode: on after `live.state on`, with the last error the brain gave.
     pub live_on: bool,
     pub live_error: Option<String>,
@@ -149,6 +190,9 @@ impl<T: Transport> Client<T> {
             confirms: Vec::new(),
             audio: None,
             audio_seq: 0,
+            indicator: None,
+            user_talking: false,
+            speaking_until: None,
             live_on: false,
             live_error: None,
             transcripts: Vec::new(),
@@ -332,6 +376,12 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        let out = self.pump_once(timeout);
+        self.update_indicator();
+        out
+    }
+
+    fn pump_once(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         self.poll_confirms()?;
         let mut timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
@@ -345,6 +395,10 @@ impl<T: Transport> Client<T> {
                 // The agent's voice; other binary kinds never come from the brain.
                 if let (Ok((MediaKind::VoiceOut, _, _, pcm)), Some(audio)) = (media::decode(&b), self.audio.as_mut()) {
                     audio.play(pcm);
+                    // PCM16 mono at 24 kHz: 48 000 bytes a second.
+                    let now = Instant::now();
+                    let from = self.speaking_until.filter(|t| *t > now).unwrap_or(now);
+                    self.speaking_until = Some(from + Duration::from_secs_f64(pcm.len() as f64 / 48_000.0));
                 }
                 return Ok(None);
             }
@@ -425,6 +479,12 @@ impl<T: Transport> Client<T> {
                 }
             }
             BrainEvent::LiveActivity(a) => {
+                if a.who == "user" {
+                    self.user_talking = a.active;
+                }
+                if a.interrupted {
+                    self.speaking_until = None;
+                }
                 if a.interrupted
                     && let Some(audio) = self.audio.as_mut()
                 {
@@ -467,6 +527,43 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(())
+    }
+
+    /// An on-screen indicator of what Freefall is doing.
+    pub fn set_indicator(&mut self, indicator: Box<dyn Indicator>) {
+        self.indicator = Some(indicator);
+        self.update_indicator();
+    }
+
+    /// What Freefall is doing now; the most urgent state wins.
+    pub fn status(&self) -> Status {
+        if !self.confirms.is_empty() {
+            Status::Asking
+        } else if !self.queue.is_empty() {
+            Status::Acting
+        } else if self.speaking_until.is_some_and(|t| t > Instant::now()) {
+            Status::Speaking
+        } else if self.live_on && self.user_talking {
+            Status::Hearing
+        } else if self.live_on {
+            Status::Listening
+        } else {
+            Status::Working
+        }
+    }
+
+    fn update_indicator(&mut self) {
+        let status = self.status();
+        if let Some(i) = self.indicator.as_mut() {
+            i.show(Some(status));
+        }
+    }
+
+    /// Hide the indicator (the session is over).
+    pub fn hide_indicator(&mut self) {
+        if let Some(i) = self.indicator.as_mut() {
+            i.show(None);
+        }
     }
 
     /// Microphone and speaker for Live mode.
@@ -820,6 +917,7 @@ impl<T: Transport> Client<T> {
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
+        self.hide_indicator();
         let _ = self.release_input();
     }
 }

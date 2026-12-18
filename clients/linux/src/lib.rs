@@ -35,6 +35,7 @@ pub mod display;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;
+pub mod overlay;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -109,6 +110,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         } else {
             None
         },
+        indicator: overlay::Overlay::start().map(|o| Box::new(o) as Box<dyn freefall_client_core::session::Indicator>),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

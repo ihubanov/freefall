@@ -135,6 +135,8 @@ pub struct RunHooks {
     pub confirm: Option<crate::session::ConfirmAsker>,
     /// Microphone and speaker for `--live`. None: Live mode is refused.
     pub audio: Option<Box<dyn crate::session::AudioIo>>,
+    /// An on-screen sign that Freefall runs (and what it does). None: no sign.
+    pub indicator: Option<Box<dyn crate::session::Indicator>>,
 }
 
 impl RunHooks {
@@ -145,6 +147,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             confirm: None,
             audio: None,
+            indicator: None,
         }
     }
 }
@@ -208,6 +211,9 @@ pub fn run_with_output(
     if let Some(audio) = hooks.audio {
         c.set_audio(audio);
     }
+    if let Some(indicator) = hooks.indicator {
+        c.set_indicator(indicator);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
@@ -225,6 +231,7 @@ pub fn run_with_output(
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
+    c.hide_indicator();
     let released = c.release_input();
     for r in &c.results {
         output(format!(

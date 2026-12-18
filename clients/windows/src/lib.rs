@@ -85,6 +85,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         user_events: Box::new(move || monitor.drain()),
         confirm: None,
         audio: None,
+        indicator: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -96,6 +97,7 @@ fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
         user_events: Box::new(Vec::new),
         confirm: None,
         audio: None,
+        indicator: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

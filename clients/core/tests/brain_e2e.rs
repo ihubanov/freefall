@@ -212,6 +212,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         }),
         confirm: None,
         audio: None,
+        indicator: None,
     };
     let out = freefall_client_core::runner::run_with("freefall-test/0.1", &a, fakes::backends(None).0, hooks).unwrap();
     assert!(out.iter().any(|l| l == "stopped: Esc pressed twice"), "{out:?}");
