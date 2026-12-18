@@ -186,6 +186,52 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn an_open_dialog_does_not_block_the_session() {
+    use std::sync::mpsc;
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let (answer_tx, answer_rx) = mpsc::channel();
+    let mut answers = Some(answer_rx);
+    c.set_confirm_asker(Box::new(move |summary: &str, countdown_s: f64| {
+        assert_eq!((summary, countdown_s), ("press return (send)", 60.0));
+        answers.take().expect("asked once")
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert!(c.confirm_pending());
+    assert!(brain.idle(), "no answer before the user decides");
+    // The session still answers the brain while the dialog is open.
+    brain.say("ax.query", json!({"query_id": "q1"}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["query_id"], "q1");
+    answer_tx.send(Some(true)).unwrap();
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert!(!c.confirm_pending());
+
+    // A dialog that goes away without an answer denies.
+    let (gone_tx, gone_rx) = mpsc::channel::<Option<bool>>();
+    let mut gone = Some(gone_rx);
+    c.set_confirm_asker(Box::new(move |_: &str, _: f64| gone.take().unwrap()));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "cmd_id": "c2", "summary": "x", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    drop(gone_tx);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+}
+
+#[test]
 fn confirmations_are_denied_and_queries_never_read_other_apps() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);

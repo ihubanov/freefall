@@ -6,6 +6,7 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -50,12 +51,23 @@ impl ClientConfig {
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 /// Asks the user to approve one action: (summary, countdown in seconds).
-/// Some(true) approves; Some(false), None (no answer, no UI) or a timeout
-/// deny. Called only when the policy is Deny, so a client with a UI asks
-/// where a headless one refuses.
-pub type ConfirmAsker = Box<dyn FnMut(&str, f64) -> Option<bool>>;
+/// Returns at once with a channel for the answer, so the session keeps
+/// pumping (keep-alive pings, frames, Esc) while a dialog is open. Some(true)
+/// approves; Some(false), None (no answer, no UI) or a dropped sender deny.
+/// Called only when the policy is Deny, so a client with a UI asks where a
+/// headless one refuses.
+pub type ConfirmAsker = Box<dyn FnMut(&str, f64) -> Receiver<Option<bool>>>;
+
+/// A confirmation the user has not answered yet.
+struct PendingConfirm {
+    confirm_id: String,
+    summary: String,
+    answer: Receiver<Option<bool>>,
+}
 
 const KEEP_FRAMES: usize = 16;
+/// How often an open confirmation dialog is checked for an answer.
+const CONFIRM_POLL: Duration = Duration::from_millis(100);
 const KEEP_TABLES: usize = 8;
 
 pub struct Client<T: Transport> {
@@ -84,6 +96,8 @@ pub struct Client<T: Transport> {
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
     asker: Option<ConfirmAsker>,
+    /// Dialogs open now, answered from `pump` as the user decides.
+    confirms: Vec<PendingConfirm>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -114,6 +128,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             asker: None,
+            confirms: Vec::new(),
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -295,7 +310,11 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        self.poll_confirms()?;
+        let mut timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        if !self.confirms.is_empty() {
+            timeout = timeout.min(CONFIRM_POLL); // answer soon after the click
+        }
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
@@ -328,21 +347,19 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = !self.stopped
-                    && (self.cfg.confirm == ConfirmPolicy::Approve
-                        || self
-                            .asker
-                            .as_mut()
-                            .and_then(|ask| ask(&r.summary, r.countdown_s))
-                            .unwrap_or(false));
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
+                if self.stopped || self.cfg.confirm == ConfirmPolicy::Approve {
+                    let approved = !self.stopped;
+                    self.reply_confirm(&r.confirm_id, &r.summary, approved)?;
+                } else if let Some(ask) = self.asker.as_mut() {
+                    let answer = ask(&r.summary, r.countdown_s);
+                    self.confirms.push(PendingConfirm {
                         confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                        summary: r.summary.clone(),
+                        answer,
+                    });
+                } else {
+                    self.reply_confirm(&r.confirm_id, &r.summary, false)?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -370,6 +387,44 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    fn reply_confirm(&mut self, confirm_id: &str, summary: &str, approved: bool) -> Result<(), String> {
+        self.log.push(format!("confirm {approved:?}: {summary}"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// Send the answers of dialogs the user has closed. After Esc twice
+    /// every open one is denied at once.
+    fn poll_confirms(&mut self) -> Result<(), String> {
+        let mut i = 0;
+        while i < self.confirms.len() {
+            let answer = match self.confirms[i].answer.try_recv() {
+                _ if self.stopped => Some(false),
+                Ok(a) => Some(a == Some(true)),
+                Err(TryRecvError::Disconnected) => Some(false),
+                Err(TryRecvError::Empty) => None,
+            };
+            match answer {
+                Some(approved) => {
+                    let p = self.confirms.remove(i);
+                    self.reply_confirm(&p.confirm_id, &p.summary, approved)?;
+                }
+                None => i += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a confirmation dialog is open.
+    pub fn confirm_pending(&self) -> bool {
+        !self.confirms.is_empty()
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their

@@ -7,7 +7,8 @@
 //! so model-written text cannot format or link), and it is closed a few
 //! seconds before the brain's countdown runs out, by this client's own clock:
 //! zenity's `--timeout` starts late (when its window is drawn), so on its own
-//! the answer could arrive after the brain stopped waiting. Anything but an explicit Allow is a denial:
+//! the answer could arrive after the brain stopped waiting. The dialog runs on
+//! its own thread, so the session keeps answering the brain meanwhile. Anything but an explicit Allow is a denial:
 //! Deny, closing the window, the timeout, zenity failing or missing.
 //! FREEFALL_CONFIRM=deny turns the dialog off (every confirmation denied).
 
@@ -36,7 +37,14 @@ pub fn asker() -> Option<ConfirmAsker> {
         return None;
     };
     Some(Box::new(move |summary: &str, countdown_s: f64| {
-        ask(&zenity, summary, countdown_s)
+        // On its own thread: the session keeps answering the brain (and its
+        // keep-alive pings) while the dialog is open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (zenity, summary) = (zenity.clone(), summary.to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(ask(&zenity, &summary, countdown_s));
+        });
+        rx
     }))
 }
 
