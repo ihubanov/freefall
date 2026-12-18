@@ -56,6 +56,10 @@ MAX_TTS_CHARS = 4000
 # Said the moment a reply starts acting without having said anything, so the
 # user hears an answer while the tools run (synthesized once, then cached).
 ACK = "One moment."
+# Seconds after the end of speech to wait for the live stream's transcript
+# before sending that utterance to the batch endpoint instead (the stream can
+# miss audio, e.g. while VoiceStudio loads its model after a restart).
+STREAM_GRACE_S = 4.0
 VOICE_PROMPT = (
     "\n\nYou talk with the user by voice: your text replies are spoken aloud. Answer in one or two short "
     "sentences, without lists, markdown, code or coordinates. Act with tools when the user asks you to do "
@@ -136,6 +140,12 @@ class VoiceStudioBackend:
         self._stream_connect = stream_connect or self._ws_connect
         self._ws: Any = None  # the live STT stream while it reads PCM
         self._ws_reader: asyncio.Task | None = None
+        # Utterances: ended (local VAD), answered by the stream, and stream
+        # finals still to drop because batch answered them instead.
+        self._ended = 0
+        self._answered = 0
+        self._skip_finals = 0
+        self.stream_grace_s = STREAM_GRACE_S
         self._http: httpx.AsyncClient | None = None
         self._q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._system = ""
@@ -198,8 +208,13 @@ class VoiceStudioBackend:
                 except (TypeError, ValueError):
                     continue
                 if ev.get("type") == "final" and ev.get("final_kind") == "utterance":
-                    if text := str(ev.get("text") or "").strip():
-                        self._utterance(text)
+                    if not (text := str(ev.get("text") or "").strip()):
+                        continue
+                    if self._skip_finals:
+                        self._skip_finals -= 1  # too late: batch answered it
+                        continue
+                    self._answered += 1
+                    self._utterance(text)
                 elif ev.get("type") == "error":
                     self._emit("error", text=f"speech-to-text: {ev.get('message') or 'error'}"[:200])
         except Exception:
@@ -261,10 +276,26 @@ class VoiceStudioBackend:
             elif ev.kind == "end":
                 self._emit("activity", active=False)
                 if self._ws is not None:
-                    continue  # the stream's own final answers
-                task = asyncio.create_task(self._transcribe(ev.pcm))
+                    self._ended += 1
+                    task = asyncio.create_task(self._await_stream(self._ended, ev.pcm))
+                else:
+                    task = asyncio.create_task(self._transcribe(ev.pcm))
                 self._stt_tasks.add(task)
                 task.add_done_callback(self._stt_tasks.discard)
+
+    async def _await_stream(self, n: int, pcm: bytes) -> None:
+        """The stream should answer utterance `n`; if it stays silent, batch."""
+        deadline = time.monotonic() + self.stream_grace_s
+        while time.monotonic() < deadline:
+            if self._answered >= n or self._ws is None:
+                break
+            await asyncio.sleep(0.05)
+        if self._answered >= n:
+            return
+        self._answered = n
+        if self._ws is not None:
+            self._skip_finals += 1
+        await self._transcribe(pcm)
 
     async def _transcribe(self, pcm: bytes) -> None:
         if len(pcm) < STT_RATE * 2 * 0.3:  # under 0.3 s: a click, not speech

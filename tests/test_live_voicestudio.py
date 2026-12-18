@@ -324,3 +324,27 @@ def test_the_stream_hears_silence_while_the_reply_plays():
     stream = asyncio.run(run())
     audio = [x for x in stream.sent if isinstance(x, bytes)]
     assert len(audio) == 1 and audio[0] == bytes(len(audio[0]))
+
+
+def test_a_silent_stream_falls_back_to_batch_and_its_late_final_is_dropped():
+    async def run():
+        servers = Servers([{"content": "Sure, here it is for you."}], [{"content": "Second answer for you."}])
+        stream = FakeStream("audio/pcm;encoding=s16le;channels=1")
+        b, _ = streaming(servers, stream)
+        b.stream_grace_s = 0.2
+        b.stt.transcribe = AsyncMock(return_value="from batch")
+        await b.connect("sys", [])
+        for chunk in (quiet(0.5), loud(0.8), quiet(1.0)):
+            for i in range(0, len(chunk), 4800):
+                await b.send_audio(chunk[i : i + 4800], 24000)
+        first = await collect(b)
+        stream.say({"type": "final", "final_kind": "utterance", "text": "late stream text"})
+        stream.say({"type": "final", "final_kind": "utterance", "text": "next question"})
+        second = await collect(b)
+        await b.close()
+        return b, first, second
+
+    b, first, second = asyncio.run(run())
+    b.stt.transcribe.assert_called_once()
+    assert [e.text for e in first if e.kind == "transcript_in"] == ["from batch"]
+    assert [e.text for e in second if e.kind == "transcript_in"] == ["next question"]
