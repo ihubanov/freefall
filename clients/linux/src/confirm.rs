@@ -4,13 +4,16 @@
 //!
 //! The dialog is zenity (GTK, present on GNOME and most desktops). It is
 //! started with an argument list (no shell), its text is plain (`--no-markup`,
-//! so model-written text cannot format or link), and it closes itself when
-//! the brain's countdown runs out. Anything but an explicit Allow is a denial:
+//! so model-written text cannot format or link), and it is closed a few
+//! seconds before the brain's countdown runs out, by this client's own clock:
+//! zenity's `--timeout` starts late (when its window is drawn), so on its own
+//! the answer could arrive after the brain stopped waiting. Anything but an explicit Allow is a denial:
 //! Deny, closing the window, the timeout, zenity failing or missing.
 //! FREEFALL_CONFIRM=deny turns the dialog off (every confirmation denied).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use freefall_client_core::session::ConfirmAsker;
 
@@ -18,7 +21,9 @@ const TITLE: &str = "Freefall: allow this action?";
 /// Longest summary shown; the brain's summaries are one line.
 const MAX_SUMMARY: usize = 600;
 /// Seconds kept back from the brain's countdown, so the answer arrives in time.
-const MARGIN_S: f64 = 2.0;
+const MARGIN_S: f64 = 5.0;
+/// How often the open dialog is checked.
+const POLL: Duration = Duration::from_millis(100);
 
 /// The dialog asker for a real run, or None when confirmations stay denied
 /// (FREEFALL_CONFIRM=deny, or no zenity on an absolute PATH entry).
@@ -36,17 +41,39 @@ pub fn asker() -> Option<ConfirmAsker> {
 }
 
 fn ask(zenity: &Path, summary: &str, countdown_s: f64) -> Option<bool> {
-    let status = Command::new(zenity)
-        .args(dialog_args(summary, countdown_s))
+    let timeout = dialog_timeout(countdown_s);
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut child = Command::new(zenity)
+        .args(dialog_args(summary, timeout))
         // The AppImage's own libraries must not leak into the system's GTK.
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .ok()?;
-    approved(status.code())
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return approved(status.code()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            // Out of time (or unable to tell): close the dialog, deny.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(false);
+            }
+        }
+    }
+}
+
+/// Seconds the dialog stays open: the brain's countdown less the margin.
+fn dialog_timeout(countdown_s: f64) -> u64 {
+    if countdown_s.is_finite() {
+        (countdown_s - MARGIN_S).clamp(5.0, 300.0) as u64
+    } else {
+        30
+    }
 }
 
 /// zenity's exit code: 0 Allow; 1 Deny or closed; 5 timed out; else failed.
@@ -58,14 +85,10 @@ fn approved(code: Option<i32>) -> Option<bool> {
     }
 }
 
-fn dialog_args(summary: &str, countdown_s: f64) -> Vec<String> {
-    let timeout = if countdown_s.is_finite() {
-        (countdown_s - MARGIN_S).clamp(5.0, 300.0) as u64
-    } else {
-        30
-    };
+fn dialog_args(summary: &str, timeout: u64) -> Vec<String> {
     let text = format!(
-        "Freefall wants to:\n\n{}\n\nAllow only if you asked for this. Closes as Deny in {timeout} s.",
+        "Freefall wants to:\n\n{}\n\nAllow only if you asked for this. \
+         If you do not answer, this closes after {timeout} seconds and counts as Deny.",
         plain(summary)
     );
     vec![
@@ -131,18 +154,23 @@ mod tests {
 
     #[test]
     fn dialog_is_plain_text_deny_by_default_and_times_out() {
-        let args = dialog_args("press return (send) <b>now</b>", 60.0);
+        let args = dialog_args("press return (send) <b>now</b>", 55);
         assert!(args.contains(&"--no-markup".to_string()));
         assert!(args.contains(&"--default-cancel".to_string()));
         let t = args.iter().position(|a| a == "--timeout").unwrap();
-        assert_eq!(args[t + 1], "58");
+        assert_eq!(args[t + 1], "55");
         assert!(args.iter().any(|a| a.contains("press return (send) <b>now</b>")));
-        let short = dialog_args("x", 1.0);
-        let t = short.iter().position(|a| a == "--timeout").unwrap();
-        assert_eq!(short[t + 1], "5");
-        let odd = dialog_args("x", f64::NAN);
-        let t = odd.iter().position(|a| a == "--timeout").unwrap();
-        assert_eq!(odd[t + 1], "30");
+        assert!(args
+            .iter()
+            .any(|a| a.contains("closes after 55 seconds and counts as Deny")));
+    }
+
+    #[test]
+    fn dialog_closes_before_the_brain_stops_waiting() {
+        assert_eq!(dialog_timeout(60.0), 55);
+        assert_eq!(dialog_timeout(1.0), 5);
+        assert_eq!(dialog_timeout(f64::NAN), 30);
+        assert_eq!(dialog_timeout(10_000.0), 300);
     }
 
     #[test]
