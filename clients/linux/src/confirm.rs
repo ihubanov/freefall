@@ -160,9 +160,10 @@ mod tests {
         let t = args.iter().position(|a| a == "--timeout").unwrap();
         assert_eq!(args[t + 1], "55");
         assert!(args.iter().any(|a| a.contains("press return (send) <b>now</b>")));
-        assert!(args
-            .iter()
-            .any(|a| a.contains("closes after 55 seconds and counts as Deny")));
+        assert!(
+            args.iter()
+                .any(|a| a.contains("closes after 55 seconds and counts as Deny"))
+        );
     }
 
     #[test]
